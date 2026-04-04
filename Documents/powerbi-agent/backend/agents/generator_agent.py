@@ -5,27 +5,40 @@ Architecture:
   - generate_from_*() methods: call LLM, return GenerateResponse
   - All user-supplied strings pass through validation before use
   - Output paths built via safe_output_path() to prevent path traversal
+
+Phase 9 Pipeline (generate_from_text):
+  1. IntentClassifierAgent  → structured GenerationBrief (domain, audience, KPIs, template)
+  2. LLM draft              → full ReportSpec using enriched prompt
+  3. _refine_if_needed      → specialist critique + optional refinement pass
+  4. _run_phase7_and_build  → layout tiling (template-aware) → title rewrite →
+                              DAX → narrative → docs → contrast audit → PBIX assembly
 """
 
 import time
 from pathlib import Path
 
+from backend.agents.contrast_audit_agent import ContrastAuditAgent
 from backend.agents.dax_generator_agent import DAXGeneratorAgent
+from backend.agents.data_validator_agent import DataValidatorAgent
 from backend.agents.documentation_agent import DataDictionaryAgent
+from backend.agents.intent_classifier_agent import IntentClassifierAgent
 from backend.agents.layout_tiling_agent import LayoutTilingAgent
 from backend.agents.m_architect_agent import MArchitectAgent
 from backend.agents.narrative_specialist import NarrativeSpecialistAgent
 from backend.agents.orchestrator_agent import OrchestratorAgent
 from backend.agents.quality_gate_agent import QualityGateAgent
+from backend.agents.template_selection_agent import TemplateSelectionAgent
 from backend.agents.theme_architect_agent import BrandDNA, ThemeArchitectAgent
+from backend.agents.title_engineer_agent import TitleEngineerAgent
 from backend.core.config import settings
 from backend.core.logging import get_logger
 from backend.core.prompts import GENERATOR_SYSTEM_PROMPT, MODIFIER_SYSTEM_PROMPT
 from backend.core.validation import safe_output_path
 from backend.models.schemas import GenerateResponse, ReportSpec
+from backend.services.geometry_service import GeometryTool
 from backend.services.llm_service import llm_json
 from backend.services.pbix_service import assemble_pbix, parse_report_spec, validate_report_spec
-from backend.services.geometry_service import GeometryTool
+from backend.services.theme_service import load_theme
 
 logger = get_logger(__name__)
 
@@ -147,6 +160,13 @@ class GeneratorAgent:
         self.theme_architect = ThemeArchitectAgent()
         self.narrative_specialist = NarrativeSpecialistAgent()
 
+        # Phase 9 New Agents
+        self.intent_classifier = IntentClassifierAgent()
+        self.template_selector = TemplateSelectionAgent()
+        self.title_engineer = TitleEngineerAgent()
+        self.contrast_auditor = ContrastAuditAgent()
+        self.data_validator = DataValidatorAgent()
+
     # ── Public interface ──────────────────────────────────────────────────────
 
     async def generate_from_text(
@@ -154,31 +174,36 @@ class GeneratorAgent:
     ) -> GenerateResponse:
         """
         Main flow for text-to-PBIX.
-        Implements a Planning-Draft-Review-Refine-Optimize cycle.
+        Pipeline: IntentClassify → Draft → Review/Refine → Phase7+Build
         """
-        logger.info("Generator: Planning report narrative", extra={"page_count": page_count})
+        logger.info("Generator: Classifying prompt intent", extra={"page_count": page_count})
 
-        # 1. Planning Pass
-        report_plan = await self._plan_report_narrative(prompt, page_count)
-        logger.info(f"Generator: Narrative Plan: {report_plan}")
+        # 1. Intent Classification Pass (replaces free-text _plan_report_narrative)
+        brief = await self.intent_classifier.classify(prompt, page_count)
+        logger.info(
+            f"Generator: Brief — domain={brief.domain}, audience={brief.audience}, "
+            f"template={brief.template_key}, kpis={brief.required_kpis}"
+        )
 
-        # 2. Draft Pass
-        user_prompt = (
-            f"Create a {page_count}-page Power BI report for: {prompt}\n"
-            f"FOLLOW THIS NARRATIVE PLAN:\n{report_plan}"
+        # 2. Draft Pass — use the enriched prompt from the brief
+        generation_prompt = (
+            f"Create a {page_count}-page Power BI report.\n\n"
+            f"{brief.enriched_prompt}"
         )
         spec_dict = await llm_json(
-            prompt=user_prompt,
+            prompt=generation_prompt,
             system=GENERATOR_SYSTEM_PROMPT,
-            report_name=prompt[:50]
+            report_name=prompt[:50],
         )
         spec = parse_report_spec(spec_dict, source_prompt=prompt)
 
-        # 3. Review + Refine Pass (delegates to shared helper)
+        # 3. Review + Refine Pass
         spec = await self._refine_if_needed(spec, prompt)
 
-        # 4. Phase 7 Optimization & Generation
-        return await self._run_phase7_and_build(spec, context=prompt)
+        # 4. Phase 7 Optimization & Assembly (template_key from brief)
+        return await self._run_phase7_and_build(
+            spec, context=prompt, template_key=brief.template_key
+        )
 
     def _persist_documentation(self, spec: ReportSpec, doc: any) -> None:
         """Saves the generated data dictionary to the output directory."""
@@ -331,8 +356,13 @@ class GeneratorAgent:
         # 4. Specialist Review & Refinement
         spec = await self._refine_if_needed(spec, "[image input]")
 
-        # 5. Phase 7 Optimization (via shared pipeline)
-        return await self._run_phase7_and_build(spec, context="[from image]")
+        # 5. Template selection — defaults to DHL_EXECUTIVE for recreations
+        template_selection = self.template_selector.select("[image recreation]")
+
+        # 6. Phase 7 Optimization (via shared pipeline)
+        return await self._run_phase7_and_build(
+            spec, context="[from image]", template_key=template_selection.template_key
+        )
 
     async def generate_from_data_file(
         self, file_bytes: bytes, filename: str
@@ -341,22 +371,39 @@ class GeneratorAgent:
         logger.info("Generating from data file", extra={"filename": filename})
         schema_info = self._summarise_data_file(file_bytes, filename)
 
-        visual_hints = suggest_visuals_from_schema(schema_info)
+        # DataValidatorAgent: pre-generation data quality check
+        quality_report = self.data_validator.validate(schema_info, filename)
+        data_warnings = self.data_validator.to_warning_strings(quality_report)
+        if not quality_report.passed:
+            logger.warning(
+                f"DataValidatorAgent: {len(quality_report.issues)} issue(s) found in '{filename}'"
+            )
 
+        # TemplateSelectionAgent: infer the right layout from the filename + schema
+        template_selection = await self.template_selector.select_async(
+            f"Data report from {filename}"
+        )
+
+        visual_hints = suggest_visuals_from_schema(schema_info)
         user_prompt = (
             f"Create a Power BI report based on this data schema:\n{schema_info.get('summary', '')}\n\n"
-            f"Visual recommendations: {visual_hints}"
+            f"{visual_hints}"
         )
         spec_dict = await llm_json(
             prompt=user_prompt,
             system=GENERATOR_SYSTEM_PROMPT,
-            report_name=filename[:50]
+            report_name=filename[:50],
         )
         spec = parse_report_spec(spec_dict, source_prompt=f"[from data file: {filename}]")
 
         # Phase 7 Optimization (parity with generate_from_text)
         spec = await self._refine_if_needed(spec, f"[from data file: {filename}]")
-        return await self._run_phase7_and_build(spec, context=f"[data file: {filename}]")
+        return await self._run_phase7_and_build(
+            spec,
+            context=f"[data file: {filename}]",
+            template_key=template_selection.template_key,
+            extra_warnings=data_warnings,
+        )
 
     async def generate_from_pbix(self, pbix_bytes: bytes) -> GenerateResponse:
         """Use an existing PBIX layout as a starting point."""
@@ -474,21 +521,35 @@ class GeneratorAgent:
 
     # ── Private: Phase 7 shared pipeline ─────────────────────────────────────
 
-    async def _run_phase7_and_build(self, spec: ReportSpec, context: str) -> GenerateResponse:
+    async def _run_phase7_and_build(
+        self,
+        spec: ReportSpec,
+        context: str,
+        template_key: str = "DHL_EXECUTIVE",
+        extra_warnings: list[str] | None = None,
+    ) -> GenerateResponse:
         """
         Shared Phase 7 optimization pipeline used by all generate_from_* methods.
-        Runs: layout tiling → DAX measures → narrative → documentation → build.
+        Runs: layout tiling (template-aware) → title rewrite → DAX measures →
+              narrative → documentation → build (with contrast audit).
         """
-        logger.info(f"Generator: Phase 7 Optimization Pass for {context}")
+        logger.info(f"Generator: Phase 7 Pass — context={context}, template={template_key}")
 
-        spec = await self.layout_tiler.optimize_layout(spec)
+        # Layout tiling with the selected template
+        spec = await self.layout_tiler.optimize_layout(spec, template_key=template_key)
 
+        # TitleEngineerAgent: rewrite generic titles to Evergreen T1-compliant sentences
+        spec = await self.title_engineer.rewrite_titles(spec, context=context)
+
+        # DAX measures
         dax_response = await self.dax_generator.generate_measures(spec)
         measures = dax_response.measures if hasattr(dax_response, "measures") else []
         logger.info(f"Generator: Generated {len(measures)} DAX measures")
 
+        # Narrative insight bar population
         await self._populate_narrative(spec, context, measures)
 
+        # Documentation
         try:
             doc_response = await self.doc_agent.generate_dictionary(spec, measures=measures)
             self._persist_documentation(spec, doc_response)
@@ -496,7 +557,7 @@ class GeneratorAgent:
         except Exception as e:
             logger.warning(f"Generator: Documentation pass failed (non-blocking): {e}")
 
-        return await self._build_response_from_spec(spec)
+        return await self._build_response_from_spec(spec, extra_warnings=extra_warnings)
 
     # ── Private: build and validate ───────────────────────────────────────────
 
@@ -515,6 +576,19 @@ class GeneratorAgent:
         if extra_warnings:
             warnings.extend(extra_warnings)
             warnings = list(dict.fromkeys(warnings))
+
+        # ContrastAuditAgent: WCAG AA check — warnings only, never blocks assembly
+        try:
+            theme = load_theme(spec.theme_path) if spec.theme_path else {}
+            contrast_result = self.contrast_auditor.audit(spec, theme)
+            contrast_warnings = self.contrast_auditor.to_warning_strings(contrast_result)
+            if contrast_warnings:
+                logger.info(
+                    f"ContrastAuditAgent: {len(contrast_warnings)} accessibility warning(s)"
+                )
+                warnings.extend(contrast_warnings)
+        except Exception as e:
+            logger.warning(f"ContrastAuditAgent failed (non-blocking): {e}")
 
         # Quality Gate — surfaces LLM-detected issues as warnings without blocking assembly
         try:

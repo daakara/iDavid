@@ -26,19 +26,19 @@ class LayoutTilingAgent:
     Supports Template-Driven selection (Gold Standard) with LLM fallback.
     """
 
-    async def optimize_layout(self, spec: ReportSpec) -> ReportSpec:
+    async def optimize_layout(self, spec: ReportSpec, template_key: str = "DHL_EXECUTIVE") -> ReportSpec:
         """
         Optimize the (x, y, width, height) coordinates for each page.
-        1. Attempts to map visuals to the DHL_EXECUTIVE template slots.
+        1. Attempts to map visuals to the selected template slots.
         2. If template mapping succeeds, applies F-pattern validation.
         3. If template mapping fails (too many visuals), falls back to LLM optimization.
         """
+        template = TEMPLATES.get(template_key, TEMPLATES["DHL_EXECUTIVE"])
         for page in spec.pages:
             if not page.visuals:
                 continue
 
             # 1. Template-Driven Pass
-            template = TEMPLATES["DHL_EXECUTIVE"]
             mapped_visuals = self._map_to_template(page.visuals, template)
 
             if mapped_visuals:
