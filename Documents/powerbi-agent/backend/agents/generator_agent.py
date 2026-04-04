@@ -14,6 +14,7 @@ Phase 9 Pipeline (generate_from_text):
                               DAX → narrative → docs → contrast audit → PBIX assembly
 """
 
+import asyncio
 import time
 from pathlib import Path
 
@@ -529,33 +530,44 @@ class GeneratorAgent:
         extra_warnings: list[str] | None = None,
     ) -> GenerateResponse:
         """
-        Shared Phase 7 optimization pipeline used by all generate_from_* methods.
-        Runs: layout tiling (template-aware) → title rewrite → DAX measures →
-              narrative → documentation → build (with contrast audit).
+        Shared Phase 7 optimization pipeline — all generate_from_* methods funnel here.
+
+        Sequential steps (each depends on the previous output):
+          layout_tiler → title_engineer → dax_generator
+
+        Parallel group (both depend only on measures, not each other):
+          _populate_narrative ║ doc_agent.generate_dictionary
+
+        Then build + assemble.
         """
         logger.info(f"Generator: Phase 7 Pass — context={context}, template={template_key}")
 
-        # Layout tiling with the selected template
+        # ── Sequential: foundation chain ─────────────────────────────────────
         spec = await self.layout_tiler.optimize_layout(spec, template_key=template_key)
-
-        # TitleEngineerAgent: rewrite generic titles to Evergreen T1-compliant sentences
         spec = await self.title_engineer.rewrite_titles(spec, context=context)
 
-        # DAX measures
         dax_response = await self.dax_generator.generate_measures(spec)
         measures = dax_response.measures if hasattr(dax_response, "measures") else []
         logger.info(f"Generator: Generated {len(measures)} DAX measures")
 
-        # Narrative insight bar population
-        await self._populate_narrative(spec, context, measures)
+        # ── Parallel: narrative + documentation (both need measures only) ─────
+        async def _doc_task() -> None:
+            try:
+                doc_response = await self.doc_agent.generate_dictionary(spec, measures=measures)
+                self._persist_documentation(spec, doc_response)
+                logger.info("Generator: Documentation complete")
+            except Exception as e:
+                logger.warning(f"Generator: Documentation pass failed (non-blocking): {e}")
 
-        # Documentation
-        try:
-            doc_response = await self.doc_agent.generate_dictionary(spec, measures=measures)
-            self._persist_documentation(spec, doc_response)
-            logger.info("Generator: Documentation complete")
-        except Exception as e:
-            logger.warning(f"Generator: Documentation pass failed (non-blocking): {e}")
+        t_parallel_start = time.perf_counter()
+        await asyncio.gather(
+            self._populate_narrative(spec, context, measures),
+            _doc_task(),
+        )
+        logger.info(
+            f"Generator: Narrative + Documentation completed in "
+            f"{time.perf_counter() - t_parallel_start:.1f}s (parallel)"
+        )
 
         return await self._build_response_from_spec(spec, extra_warnings=extra_warnings)
 
