@@ -510,39 +510,67 @@ powerbi-agent/
 
 > **Updated:** 2026-04-04 following a full codebase audit. Any agent editing `generator_agent.py` MUST read this section.
 
-### 9.1 The Actual Generation Pipeline (as implemented)
+### 9.1 The Actual Generation Pipeline (as implemented, Phase 9 final)
 
-The AGENT.md §6.1 description ("Two-Pass: Skeleton → Population") describes the *intended* future architecture. The current implementation works differently:
+> **Updated:** 2026-04-04 (Phase 9 wiring). All 5 new specialist agents are now active.
 
 ```
 generate_from_text():
-  1. _plan_report_narrative()      → text narrative plan (LLM)
-  2. llm_json(GENERATOR_SYSTEM_PROMPT)  → full spec draft (LLM, uses plan as context)
-  3. orchestrator.critique(mock_report)  → specialist review (9 LLMs in parallel)
-  4. if score < 4.0: llm_json(MODIFIER_SYSTEM_PROMPT)  → refine pass (LLM)
-  5. layout_tiler.optimize_layout()      → template mapping + geometry validation
-  6. dax_generator.generate_measures()   → DAX measures (LLM)
-  7. narrative_specialist.generate_executive_summary()  → insight bar text (LLM)
-  8. doc_agent.generate_dictionary()     → data dictionary (LLM)
-  9. _build_response_from_spec()         → overlap detection + QualityGate + PBIX assembly
+  1. intent_classifier.classify(prompt, page_count)
+         → GenerationBrief { domain, audience, required_kpis, template_key, enriched_prompt }
+  2. llm_json(GENERATOR_SYSTEM_PROMPT, enriched_prompt)
+         → full ReportSpec draft
+  3. orchestrator.critique(mock_report)
+         → 9 LLM specialists in parallel; produces CritiqueResult
+  4. if overall_score < 4.0: llm_json(MODIFIER_SYSTEM_PROMPT)
+         → refined ReportSpec
+  5. _run_phase7_and_build(spec, template_key=brief.template_key):
+       5a. layout_tiler.optimize_layout(spec, template_key)
+               → template-aware slot mapping (DHL_EXECUTIVE / DEEP_DIVE_ANALYST / MOBILE_OPTIMIZED)
+               → GeometryTool F-pattern validation; LLM fallback if slots overflow
+       5b. title_engineer.rewrite_titles(spec)
+               → all visual titles rewritten to Evergreen T1 sentences (8–12 words)
+       5c. dax_generator.generate_measures(spec)
+               → DAX measures; returns DAXGeneratorResponse (access .measures, NOT len())
+       5d. narrative_specialist.generate_executive_summary()
+               → insight bar text for each page
+       5e. doc_agent.generate_dictionary(spec, measures)
+               → data dictionary; writes to outputs/
+  6. _build_response_from_spec(spec):
+       6a. GeometryTool.detect_overlaps() + apply_hero_row_tiling() if needed
+       6b. validate_report_spec(spec) → initial warnings list
+       6c. contrast_auditor.audit(spec, load_theme(spec.theme_path))
+               → WCAG AA 4.5:1 contrast check; warnings appended (NEVER blocks)
+       6d. quality_gate.review(spec) → QA issues appended as warnings
+       6e. assemble_pbix(spec, output_dir) → writes .pbix file
+       6f. spec.model_dump_json() persisted to outputs/{name}_spec_{ts}.json
 ```
 
-**Key deviation from §6.1 docs:** The LLM generates a full spec first; the template is applied *afterward* in step 5. This works but wastes tokens when the LLM layout doesn't match the template slots — the tiler either forces it into the template or falls back to a second LLM call.
+**generate_from_data_file() additions (Phase 9):**
+- After `_summarise_data_file()`: `data_validator.validate(schema_info, filename)` → data quality warnings merged into response.
+- `template_selector.select_async(f"Data report from {filename}")` → `template_key` passed to Phase 7.
 
-### 9.2 Generation Path Parity Matrix
+**generate_from_image() additions (Phase 9):**
+- `template_selector.select("[image recreation]")` → `template_key` passed to Phase 7.
 
-All four input paths MUST call the same Phase 7 optimization chain:
+**Key design note:** The LLM generates a full spec first; the template is applied *afterward* in step 5a. This means the tiler may need to re-layout if the LLM chose different visual counts than the template expects — this is by design (LLM provides intent, template enforces alignment).
+
+### 9.2 Generation Path Parity Matrix (Phase 9 final — all paths complete)
+
+All four input paths call the same Phase 7 optimization chain via `_run_phase7_and_build()`:
 
 | Step | `generate_from_text` | `generate_from_image` | `generate_from_data_file` | `generate_from_pbix` |
 |---|---|---|---|---|
-| Narrative plan | ✅ | ❌ | ❌ | ❌ |
-| Specialist review | ✅ | ✅ `_refine_if_needed` | ❌ **BUG** | ❌ **BUG** |
-| Layout tiling | ✅ | ✅ | ❌ **BUG** | ❌ **BUG** |
-| DAX generation | ✅ | ❌ **missing** | ❌ **BUG** | ❌ **BUG** |
-| Narrative populate | ✅ | ✅ | ❌ **BUG** | ❌ **BUG** |
-| Quality gate | ❌ **wired but not called** | ❌ | ❌ | ❌ |
-
-Phase 9 resolves all ❌ **BUG** items.
+| Intent classification | ✅ IntentClassifierAgent | ❌ (image has no text prompt) | ❌ (schema-driven) | ❌ (spec-driven) |
+| Data quality check | ❌ | ❌ | ✅ DataValidatorAgent | ❌ |
+| Template selection | ✅ via brief.template_key | ✅ select() sync | ✅ select_async() | ❌ default DHL_EXECUTIVE |
+| Specialist review | ✅ `_refine_if_needed` | ✅ `_refine_if_needed` | ✅ `_refine_if_needed` | ✅ `_refine_if_needed` |
+| Layout tiling (template-aware) | ✅ | ✅ | ✅ | ✅ |
+| Title rewriting (T1 Evergreen) | ✅ TitleEngineerAgent | ✅ | ✅ | ✅ |
+| DAX generation | ✅ | ✅ | ✅ | ✅ |
+| Narrative populate | ✅ | ✅ | ✅ | ✅ |
+| Contrast audit | ✅ ContrastAuditAgent | ✅ | ✅ | ✅ |
+| Quality gate | ✅ | ✅ | ✅ | ✅ |
 
 ### 9.3 Known Bugs Resolved in Phase 9
 
@@ -567,17 +595,30 @@ Every `LayoutSlot.types` list MUST contain only values from `VisualType` (or `"a
 ## 10. Environment Variables
 
 ```env
-# Global LLM Mode: "cloud" or "local-only"
-LLM_MODE=cloud
-LLM_PROVIDER=gemini
+# ── LLM Provider ──────────────────────────────────────────────────────────────
+# Options: gemini | anthropic | ollama | llamacpp
+LLM_PROVIDER=llamacpp
 
-# Cloud Keys
+# local-only: routes to llamacpp if GGUF found, else Ollama. No cloud calls.
+# cloud: uses LLM_PROVIDER above (gemini/anthropic)
+LLM_MODE=local-only
+
+# ── Cloud Keys (only needed when LLM_PROVIDER != llamacpp) ───────────────────
 ANTHROPIC_API_KEY=your_key_here
 GOOGLE_API_KEY=your_key_here
 
-# Local Ollama
+# ── Ollama (only needed when LLM_PROVIDER=ollama) ────────────────────────────
 OLLAMA_HOST=http://localhost:11434
 OLLAMA_MODEL=llama3
+
+# ── llama-cpp-python (self-contained, no server, no internet after download) ──
+# Download model first:  python scripts/download_model.py
+# Options: qwen2.5-3b (2GB, best JSON), phi3 (2.3GB), mistral (4.1GB, best quality)
+LLAMACPP_MODEL_PATH=models/qwen2.5-3b-instruct-q4_k_m.gguf
+LLAMACPP_N_CTX=4096        # context window — increase to 8192 for long prompts
+LLAMACPP_N_THREADS=0       # 0 = auto-detect from cpu_count()
+LLAMACPP_N_GPU_LAYERS=0    # 0 = CPU only; increase for Metal/CUDA offload
+LLAMACPP_VERBOSE=false     # true = show llama.cpp token output (debug only)
 ```
 
 ---
@@ -590,4 +631,12 @@ OLLAMA_MODEL=llama3
 | `QualityGateAgent` is a separate class not merged into `_build_response_from_spec` | Separation of concerns — quality review is LLM-assisted and async; assembly is deterministic. Keeping them separate allows fast mode to skip QA without touching assembly logic. | Phase 9 |
 | `evergreen_percentage` calculated in Orchestrator not in specialists | Evergreen criteria span multiple specialist domains (text = narrative, color = design, layout = composition). Only the Orchestrator has the full merged picture needed for an accurate total score. | Phase 9 |
 | Two layout templates added (Deep-Dive Analyst, Mobile) alongside DHL Executive | Different report intents require different visual density and flow. One template can't serve a CFO executive summary and a drill-down analyst view simultaneously. | Phase 9 |
+| `IntentClassifierAgent` replaces `_plan_report_narrative()` | The old helper returned an unstructured text string. The new agent returns a typed `GenerationBrief` with `template_key`, `enriched_prompt`, `domain`, `audience`, and `required_kpis`. Structured output avoids prompt injection via user-controlled narrative and enables downstream agents to consume individual fields. `_plan_report_narrative()` kept in file for debugging but no longer called. | Phase 9 wiring |
+| `ContrastAuditAgent` is pure-deterministic, zero LLM | WCAG AA contrast ratios are a mathematical formula (WCAG 2.1 relative luminance). Using an LLM for a deterministic check adds latency and cost with no quality benefit. Result is always warnings-only; it never blocks assembly. | Phase 9 wiring |
+| `DataValidatorAgent` runs before LLM draft, not after | Pre-generation validation catches schema issues (empty columns, high cardinality, missing headers) before they corrupt the spec. Running after assembly is too late — the LLM has already made poor visual-type decisions based on bad schema data. | Phase 9 wiring |
+| `TemplateSelectionAgent` has a sync fast-path (`select()`) and async LLM fallback (`select_async()`) | The sync keyword classifier is sufficient for 90% of cases and adds zero latency. The async LLM fallback handles ambiguous prompts. Callers choose the appropriate method based on whether they're already in an async context. | Phase 9 wiring |
+| `llamacpp` provider falls back to `ollama` in local-only mode | If no GGUF is found at `LLAMACPP_MODEL_PATH`, `LLM_MODE=local-only` silently falls back to Ollama rather than crashing startup. This lets the app work during model download and for users who prefer Ollama. | Phase 10 |
+| llama-cpp-python serialised via `asyncio.Lock` not `Semaphore(1)` | `llama_cpp.Llama` is not thread-safe — two concurrent `asyncio.to_thread()` calls would cause undefined behaviour. A `Lock` makes the serialisation explicit and self-documenting. A `Semaphore(1)` would work but hides intent. | Phase 10 |
+| `_get_llamacpp_llm()` is a lazy singleton loaded on first call | Loading a 2–4 GB GGUF model at import time would slow every test and startup that doesn't use llamacpp. Lazy load means zero cost until the first actual inference call. | Phase 10 |
+| Phase 7 `_populate_narrative` + `doc_agent` run with `asyncio.gather` | Both agents need only the DAX measures output — they have no data dependency on each other. Running them in parallel saves one full LLM call latency (~15–40s on Ollama, ~2–4s on cloud). | Phase 10 |
 

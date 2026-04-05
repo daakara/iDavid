@@ -244,23 +244,27 @@ def _llamacpp_call_sync(
     """
     Synchronous llama-cpp-python call — always run via asyncio.to_thread().
 
-    For response_model: uses instructor.from_llama_cpp() for Pydantic validation.
+    For response_model: uses LlamaGrammar.from_json_schema() to enforce the
+    Pydantic schema at token-generation level (guaranteed valid output — no
+    post-hoc retries needed). Then validates with model_validate_json().
+
     For plain JSON: uses response_format={"type":"json_object"} (grammar-enforced).
     """
+    import json as _json
+    from llama_cpp import LlamaGrammar
+
     llm = _get_llamacpp_llm()
 
     if response_model is not None:
-        if instructor is None:
-            raise LLMError(
-                detail="instructor package missing",
-                safe_message="Run: pip install instructor",
-            )
-        client = instructor.from_llama_cpp(llm)
-        return client.chat.completions.create(
-            response_model=response_model,
+        schema = response_model.model_json_schema()
+        grammar = LlamaGrammar.from_json_schema(_json.dumps(schema))
+        result = llm.create_chat_completion(
             messages=messages,
+            grammar=grammar,
             temperature=temperature,
         )
+        content = result["choices"][0]["message"]["content"]
+        return response_model.model_validate_json(content)
 
     result = llm.create_chat_completion(
         messages=messages,
@@ -302,7 +306,7 @@ async def llamacpp_json(
     )
 
     if response_model is not None:
-        return raw  # already a validated Pydantic instance from instructor
+        return raw  # already a validated Pydantic instance from LlamaGrammar + model_validate_json
 
     # raw is a JSON string from create_chat_completion
     return _safe_json_parse(raw if isinstance(raw, str) else str(raw), "llamacpp")

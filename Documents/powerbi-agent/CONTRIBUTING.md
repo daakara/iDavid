@@ -112,3 +112,15 @@ The following issues were discovered during the 2026-04-04 audit. Use this as a 
 
 **Rule:** Any enhancement to one `generate_from_*` method must be applied to all four paths unless there is an explicit, documented reason to exclude a path. Check `AGENT.md §9.2` parity matrix before closing a generation PR.
 
+
+### Pitfall 7: llama-cpp-python is not thread-safe — always use the asyncio Lock
+
+**Problem:** `llama_cpp.Llama` cannot be called concurrently from multiple threads. If two `asyncio.to_thread()` calls hit the same `Llama` instance simultaneously (which asyncio will do freely), you get segfaults or corrupted output.
+
+**Rule:** All calls to `_llamacpp_call_sync` must acquire `_llamacpp_lock` first. Never call `_get_llamacpp_llm()` outside `llamacpp_json()`. Never add a second code path that bypasses the lock.
+
+### Pitfall 8: Parallelising coroutines that mutate shared state
+
+**Problem:** `_populate_narrative` and `doc_agent.generate_dictionary` run in parallel via `asyncio.gather`. Both receive the same `spec` object. `_populate_narrative` mutates `spec.pages[0].visuals[n].title` after its LLM call returns. Because asyncio is cooperative (not preemptive), `doc_agent` builds its prompt before either coroutine has received an LLM response — so it reads the pre-narrative title. This is acceptable here but would be a bug if ordering mattered.
+
+**Rule:** Before parallelising two coroutines with `asyncio.gather`, draw the dependency graph. If coroutine B reads data that coroutine A writes, they must remain sequential. Document the accepted read order in a comment above the `gather` call.
