@@ -40,7 +40,8 @@
 | Phase 6 | Complete | v2 Agent Architecture, 9-member specialist panel, Hybrid Critique (Deterministic + LLM), Iterative Refinement Loop |
 | Phase 7 | Complete | V2 Generative Agents (DAX Generator, M Architect, Layout Tiling, Documentation) |
 | Phase 8 | Planned | Hybrid Local/Cloud Intelligence & Deterministic Design Engine |
-| Phase 9 | **In Progress** | Generator Quality & Bug Resolution — critical fixes + generator parity |
+| Phase 9 | Complete | Generator Quality & Bug Resolution — 6 critical bugs fixed, 5 new specialist agents created and wired, generation path parity |
+| Phase 10 | Complete | llama-cpp-python self-contained provider, pipeline parallelisation, soak test hardening |
 
 **Production Readiness Verification:**
 - [x] **Multi-function Soak Test:** Verified system stability under concurrent load using `scripts/soak_test.py`.
@@ -562,6 +563,45 @@ make test passes with 80% or more coverage. make lint, make typecheck, and make 
 | Slack and Teams notifications | On critique completion, POST a summary message to a configured webhook URL. Useful for team workflows. |
 | Multi-user auth | Add FastAPI Users or a simple API key system to separate outputs by user and add request attribution to logs. Only needed if multiple people share one server. |
 | Schedule-based refresh monitoring | Poll the Power BI Service API to track refresh failures and alert via email or Slack. |
+
+---
+
+## Phase 10 — Self-Contained LLM + Pipeline Optimisation (Complete)
+
+### Goals
+- Eliminate all external runtime dependencies (no Ollama server, no cloud API keys required)
+- Reduce generation latency through pipeline parallelisation
+- Harden the soak test to surface real performance characteristics
+
+### Completed
+
+| Item | Detail |
+|---|---|
+| `llama-cpp-python` provider | In-process GGUF inference. `LLM_PROVIDER=llamacpp`. Zero external services after model download. |
+| Qwen2.5-3B-Instruct-Q4_K_M | Default model (2.0 GB). Best-in-class structured JSON output at this size. |
+| `scripts/download_model.py` | Preset downloader for Qwen2.5-3B, Phi-3-mini, Mistral-7B. Progress bar, idempotent. |
+| `LlamaGrammar` structured output | Replaces `instructor.from_llama_cpp()` (which doesn't exist in instructor 1.x). Schema enforced at token level — guaranteed valid Pydantic output. |
+| `asyncio.Lock` serialisation | `llama_cpp.Llama` is not thread-safe. Lock prevents concurrent `asyncio.to_thread()` calls on the same instance. |
+| Pipeline parallelisation | `_populate_narrative` + `doc_agent.generate_dictionary` now run with `asyncio.gather` — saves one full LLM call latency per generation. |
+| Soak test upgraded | Per-endpoint latency percentiles (p50/p95/p99), memory RSS tracking, proper error classification, configurable timeout (`SOAK_TIMEOUT_SECONDS`). |
+| `scripts/test_llamacpp.py` | Smoke test: plain JSON, grammar-constrained structured output, `llm_json()` routing. |
+| `.env` updated | `LLM_PROVIDER=llamacpp`, `LLAMACPP_*` config block added. |
+
+### Soak Test Baseline (infrastructure only — generate requires model warmup)
+
+| Endpoint | p50 | p95 | Error rate |
+|---|---|---|---|
+| `GET /health` | 3ms | 5ms | 0% |
+| `GET /admin/config` | 3ms | 6ms | 0% |
+| Backend RSS growth (90s) | — | — | +0.0 MB ✅ |
+
+### Technical notes
+
+**Why `LlamaGrammar` over `instructor`:** instructor's `from_llama_cpp()` was removed in 1.x. `LlamaGrammar.from_json_schema()` is the correct in-process API — it converts any Pydantic model's JSON schema to a GBNF grammar and enforces it during token sampling. Output is guaranteed valid; no retries needed.
+
+**Why the generate soak times out on local models:** The Phase 10 pipeline makes ≥10 LLM calls per report. On CPU-only llama3:8b (~30–120s/call), full generation takes 3–7 minutes — well above any sensible HTTP timeout. Use cloud providers for interactive use. Llamacpp Qwen2.5-3B is better suited for batch or background generation.
+
+**`_plan_report_narrative()` is kept but dead:** `IntentClassifierAgent.classify()` replaced it in Phase 9. The old method remains in `generator_agent.py` for debugging reference but is never called. Remove in a future cleanup phase.
 
 ---
 

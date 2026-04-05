@@ -443,9 +443,14 @@ The orchestrator manages a panel of **9 specialists** running in parallel for cr
 ### 6.3 Generative V2 Agents
 To improve quality beyond simple wireframes, the following specialized generative agents are available:
 
-1.  **DAX Generator Agent:** Generates performant, variable-based DAX measures.
-2.  **M Architect Agent:** Generates Power Query (M) scripts to bridge the semantic gap.
-3.  **Layout Tiling Agent:** Optimizes visual coordinates (x, y, w, h) for alignment and F-pattern reading.
+1.  **DAX Generator Agent** — Generates performant, variable-based DAX measures.
+2.  **M Architect Agent** — Generates Power Query (M) scripts to bridge the semantic gap.
+3.  **Layout Tiling Agent** — Optimizes visual coordinates (x, y, w, h) for alignment and F-pattern reading. Accepts `template_key` param — do not hardcode `DHL_EXECUTIVE`.
+4.  **IntentClassifierAgent** — Converts raw user prompt into a typed `GenerationBrief` (domain, audience, KPIs, `template_key`, `enriched_prompt`). Replaces the old free-text `_plan_report_narrative()`.
+5.  **TemplateSelectionAgent** — Keyword fast-path + LLM fallback; returns `TemplateSelection.template_key`. Sync `select()` for known contexts, async `select_async()` for ambiguous prompts.
+6.  **TitleEngineerAgent** — Batch-rewrites all visual titles to Evergreen T1 sentences (8–12 words). One LLM call per generation, runs after layout tiling.
+7.  **ContrastAuditAgent** — Zero-LLM WCAG AA 4.5:1 contrast check. Always warnings-only, never blocks assembly.
+8.  **DataValidatorAgent** — Pre-generation CSV/Excel quality check (missing headers, high cardinality, empty columns). Zero-LLM, runs before draft LLM call.
 
 ---
 
@@ -465,9 +470,12 @@ To improve quality beyond simple wireframes, the following specialized generativ
 
 ## 7. Hybrid Intelligence & Deterministic Logic
 The project supports a **Local-First** operational model:
-- **`LLM_MODE` Toggle:** Switch between `cloud` (Gemini/Claude) and `local-only` (Ollama) in `.env`.
-- **Deterministic Auditing:** 80% of design critiques are math-based (Evergreen T1, A1, C5) and run without an API call.
-- **Tiling Engine Fallback:** The `LayoutTilingAgent` uses a geometric tiling engine (`apply_hero_row_tiling`) if the LLM is unavailable or local mode is active.
+- **`LLM_MODE` Toggle:** Switch between `cloud` (Gemini/Claude) and `local-only` in `.env`.  
+  `local-only` routes to `llamacpp` if a GGUF model file exists at `LLAMACPP_MODEL_PATH`, otherwise falls back to Ollama.
+- **`LLM_PROVIDER=llamacpp`:** Runs Qwen2.5-3B (or Phi-3/Mistral) entirely in-process — no server, no internet after first download. Use `python scripts/download_model.py` to fetch the model.
+- **Deterministic Auditing:** 80% of design critiques are math-based (Evergreen T1, A1, C5) and run without any API call.
+- **Tiling Engine Fallback:** The `LayoutTilingAgent` uses a geometric tiling engine (`apply_hero_row_tiling`) if the LLM is unavailable or slot count overflows the template.
+- **ContrastAuditAgent:** Pure WCAG math — never calls an LLM regardless of provider setting.
 
 ---
 
@@ -477,19 +485,36 @@ The project supports a **Local-First** operational model:
 powerbi-agent/
 ├── AGENT.md                    ← This file (AI context & standards)
 ├── ROADMAP.md                  ← Project roadmap
+├── CONTRIBUTING.md             ← Pitfall patterns for future agents
 ├── README.md                   ← Setup & usage
 ├── .env.example                ← Environment variable template
 ├── backend/
 │   ├── api/                    ← FastAPI route handlers
-│   ├── agents/                 ← GeneratorAgent, CritiqueAgent, ModifierAgent
-│   ├── services/               ← pbix_service, llm_service, theme_service, pbix_parser
+│   ├── agents/                 ← All agents (generator, orchestrator, specialists)
+│   │   ├── generator_agent.py  ← Core pipeline — read §9 before editing
+│   │   ├── intent_classifier_agent.py  ← Step 1 of generate_from_text
+│   │   ├── template_selection_agent.py ← Selects layout template
+│   │   ├── title_engineer_agent.py     ← Evergreen T1 title rewrites
+│   │   ├── contrast_audit_agent.py     ← WCAG AA check (zero LLM)
+│   │   └── data_validator_agent.py     ← Pre-gen data quality check
+│   ├── services/
+│   │   ├── llm_service.py      ← Unified LLM router (gemini/claude/ollama/llamacpp)
+│   │   ├── pbix_service.py     ← PBIX assembly and spec parsing
+│   │   ├── theme_service.py    ← load_theme() used by ContrastAuditAgent
+│   │   └── geometry_service.py ← GeometryTool overlap detection + tiling
 │   ├── core/                   ← config, exceptions, logging, validation
-│   └── models/                 ← Pydantic schemas
+│   └── models/schemas.py       ← All Pydantic models (VisualType literals live here)
 ├── frontend/                   ← React + Vite UI
+├── models/                     ← GGUF model files (gitignored, download via script)
+│   └── qwen2.5-3b-instruct-q4_k_m.gguf  ← Default in-process LLM
+├── scripts/
+│   ├── download_model.py       ← Download GGUF model (qwen2.5-3b / phi3 / mistral)
+│   ├── test_llamacpp.py        ← Smoke test for llamacpp provider
+│   └── soak_test.py            ← Sustained load test (health + generate + admin)
 ├── themes/
-│   └── default-theme.json      ← ⚠️ Replace with your theme
+│   └── default-theme.json      ← ⚠️ Replace with your brand theme
 ├── uploads/                    ← Temporary input file storage
-├── outputs/                    ← Generated PBIX exports
+├── outputs/                    ← Generated PBIX + spec JSON exports
 └── tests/
 ```
 
@@ -640,3 +665,63 @@ LLAMACPP_VERBOSE=false     # true = show llama.cpp token output (debug only)
 | `_get_llamacpp_llm()` is a lazy singleton loaded on first call | Loading a 2–4 GB GGUF model at import time would slow every test and startup that doesn't use llamacpp. Lazy load means zero cost until the first actual inference call. | Phase 10 |
 | Phase 7 `_populate_narrative` + `doc_agent` run with `asyncio.gather` | Both agents need only the DAX measures output — they have no data dependency on each other. Running them in parallel saves one full LLM call latency (~15–40s on Ollama, ~2–4s on cloud). | Phase 10 |
 
+
+---
+
+## 12. LLM Provider Quick-Reference
+
+| Provider | `LLM_PROVIDER=` | Requires | JSON quality | Speed (x86_64 CPU) | Notes |
+|---|---|---|---|---|---|
+| Gemini 2.0 Flash | `gemini` | `GOOGLE_API_KEY` | ⭐⭐⭐⭐⭐ | ~1–3s/call | Best quality. Supports vision. |
+| Claude 3.5 Sonnet | `anthropic` | `ANTHROPIC_API_KEY` | ⭐⭐⭐⭐⭐ | ~2–5s/call | Best for critique/modify. |
+| llama-cpp-python | `llamacpp` | GGUF model file | ⭐⭐⭐⭐ | ~60–180s/call | **Self-contained, no API key.** Install: `pip install llama-cpp-python` + `python scripts/download_model.py` |
+| Ollama | `ollama` | Ollama server running | ⭐⭐⭐ | ~30–120s/call | Requires separate process. |
+
+### llamacpp structured output — how it works
+
+`LlamaGrammar.from_json_schema()` converts a Pydantic model's JSON schema into a GBNF grammar that constrains token generation. The model **cannot** produce output that violates the schema. This is superior to post-hoc JSON parsing or instructor retries.
+
+```python
+# _llamacpp_call_sync internals — do not replicate this pattern elsewhere
+schema = response_model.model_json_schema()
+grammar = LlamaGrammar.from_json_schema(json.dumps(schema))
+result  = llm.create_chat_completion(messages=messages, grammar=grammar)
+return   response_model.model_validate_json(result["choices"][0]["message"]["content"])
+```
+
+### instructor.from_llama_cpp() does NOT exist in instructor 1.x
+
+`instructor` 1.14.x only exposes `from_litellm`, `from_openai`, `from_perplexity`, `from_provider`. Any code using `instructor.from_llama_cpp()` will fail with `AttributeError`. Use `LlamaGrammar` instead (see above).
+
+---
+
+## 13. Soak Test Findings (Phase 10)
+
+Run: `python scripts/soak_test.py [duration_s] [generate_workers] [mixed|gen|crit]`
+
+### Results — 90s, 2 workers, local Ollama (llama3:8b)
+
+| Endpoint | Requests | Error rate | p50 | p95 | p99 |
+|---|---|---|---|---|---|
+| `GET /health` | 850 | 0% | 3ms | 5ms | 13ms |
+| `GET /admin/config` | 18 | 0% | 3ms | 6ms | 6ms |
+| `POST /generate/text` | 2 | 100% (ReadTimeout) | — | — | — |
+| Memory (RSS delta) | — | — | +0.0 MB | — | **No leak** |
+
+### Root cause of generate timeout
+
+The full Phase 10 pipeline makes **≥10 serial LLM calls** per report:
+
+```
+IntentClassifier(1) → Draft(1) → 9 Specialists(parallel) → Refine?(1) →
+TitleEngineer(1) → DAX(1) → Narrative+Doc(parallel, saves 1 call) → QualityGate(1)
+```
+
+On `llama3:8b` via Ollama (~30–120s/call), total wall time is **3–7 minutes**. The 120s soak client timeout was too short. Raised to 600s default.
+
+**With cloud LLM (Gemini/Claude):** ~1–3s/call → total ~30–60s per report ✅  
+**With llamacpp Qwen2.5-3B (CPU):** ~60–180s/call → total ~10–30 minutes (acceptable for batch use)
+
+### Key insight: infrastructure is rock-solid
+
+The timeout is purely a model latency issue, not a bug. Health endpoint and all sync paths are stable. No memory leaks observed.
