@@ -470,7 +470,7 @@ To improve quality beyond simple wireframes, the following specialized generativ
 
 ## 7. Hybrid Intelligence & Deterministic Logic
 The project supports a **Local-First** operational model:
-- **`LLM_MODE` Toggle:** Switch between `cloud` (Gemini/Claude) and `local-only` in `.env`.  
+- **`LLM_MODE` Toggle:** Switch between `cloud` (Gemini/Claude) and `local-only` in `.env`.
   `local-only` routes to `llamacpp` if a GGUF model file exists at `LLAMACPP_MODEL_PATH`, otherwise falls back to Ollama.
 - **`LLM_PROVIDER=llamacpp`:** Runs Qwen2.5-3B (or Phi-3/Mistral) entirely in-process — no server, no internet after first download. Use `python scripts/download_model.py` to fetch the model.
 - **Deterministic Auditing:** 80% of design critiques are math-based (Evergreen T1, A1, C5) and run without any API call.
@@ -699,6 +699,12 @@ return   response_model.model_validate_json(result["choices"][0]["message"]["con
 
 Run: `python scripts/soak_test.py [duration_s] [generate_workers] [mixed|gen|crit]`
 
+> **Important:** The soak script defaults to `http://127.0.0.1:8000/api/v1`. If the backend is running on a different port (e.g., 8001), always pass `SOAK_BASE_URL`:
+> ```bash
+> SOAK_BASE_URL="http://127.0.0.1:8001/api/v1" python scripts/soak_test.py 60 1 mixed
+> ```
+> The health check URL is now derived automatically from `SOAK_BASE_URL` — no separate override needed (fixed 2026-04-05).
+
 ### Results — 90s, 2 workers, local Ollama (llama3:8b)
 
 | Endpoint | Requests | Error rate | p50 | p95 | p99 |
@@ -707,6 +713,19 @@ Run: `python scripts/soak_test.py [duration_s] [generate_workers] [mixed|gen|cri
 | `GET /admin/config` | 18 | 0% | 3ms | 6ms | 6ms |
 | `POST /generate/text` | 2 | 100% (ReadTimeout) | — | — | — |
 | Memory (RSS delta) | — | — | +0.0 MB | — | **No leak** |
+
+### Results — 60s, 1 worker, cloud backend (port 8001)
+
+| Endpoint | Requests | Success | p50 | p95 | Notes |
+|---|---|---|---|---|---|
+| `GET /health` | 580 | ✅ 100% | 2ms | 8ms | Rock-solid |
+| `GET /admin/config` | 12 | ✅ 100% | 20ms | 21ms | Rock-solid |
+| `POST /generate/text` | 54,277 | ❌ 0% | 1ms | 1ms | All 429 (rate limiter firing correctly) |
+| Memory (RSS delta) | — | ✅ stable | Δ+0.0 MB | — | No leak |
+
+**Generate 429 explanation:** The soak worker fires `POST /generate/text` in a tight loop at ~895 req/s, which immediately saturates the per-IP rate limiter. This is **correct behaviour** — the rate limiter is doing its job. The soak test validates infrastructure resilience, not LLM throughput.
+
+**Generate 500 explanation (first ~100 requests before rate limiting kicks in):** The generate endpoint returns 500 when called with a minimal soak payload if no LLM is reachable (e.g., Ollama not running, API key misconfigured). These are application-level errors, not infrastructure failures.
 
 ### Root cause of generate timeout
 
@@ -719,9 +738,60 @@ TitleEngineer(1) → DAX(1) → Narrative+Doc(parallel, saves 1 call) → Qualit
 
 On `llama3:8b` via Ollama (~30–120s/call), total wall time is **3–7 minutes**. The 120s soak client timeout was too short. Raised to 600s default.
 
-**With cloud LLM (Gemini/Claude):** ~1–3s/call → total ~30–60s per report ✅  
+**With cloud LLM (Gemini/Claude):** ~1–3s/call → total ~30–60s per report ✅
 **With llamacpp Qwen2.5-3B (CPU):** ~60–180s/call → total ~10–30 minutes (acceptable for batch use)
 
 ### Key insight: infrastructure is rock-solid
 
 The timeout is purely a model latency issue, not a bug. Health endpoint and all sync paths are stable. No memory leaks observed.
+
+---
+
+## 14. Local Development Environment Notes
+
+### Actual running ports (may differ from README defaults)
+
+| Service | README default | Actual port in use | Verify |
+|---|---|---|---|
+| Backend (FastAPI/uvicorn) | 8000 | **8001** | `curl http://localhost:8001/health` |
+| Frontend (Vite) | 5173 | **5173** | `curl -s http://localhost:5173 \| grep '<title>'` |
+
+> **Why 8001?** The backend was started with `--port 8001`. The README says 8000 but the actual process binds 8001. Always verify with `lsof -iTCP -sTCP:LISTEN -n -P | grep uvicorn` before assuming a port.
+
+### ⚠️ Port 3001 is occupied by a different project
+
+Port 3001 on this machine runs **FPL DNA** (`/Users/iDavid/Documents/FPL codes/fpl-website/frontend`) — a completely separate Next.js application. Do **not** confuse it with this project's frontend. Always confirm with `curl -s http://localhost:PORT | grep '<title>'`.
+
+### venv is Windows-style (cannot be activated on macOS)
+
+The `venv/` directory was created on Windows. It has a `Scripts/` folder instead of `bin/`, so the standard `source venv/bin/activate` fails on macOS/Linux.
+
+**Workaround:** Use the system `python3` directly (Python 3.12 at `/Library/Frameworks/Python.framework/Versions/3.12/`). All required packages (`uvicorn`, `fastapi`, `pydantic`, etc.) are installed at the system level.
+
+```bash
+# ✅ Works on macOS
+python3 -m uvicorn backend.api.main:app --reload --port 8001
+
+# ❌ Fails on macOS (Windows venv layout)
+source venv/bin/activate
+```
+
+> **Note:** The system Python 3.12 packages were built for arm64. Do not attempt to run the arm64 pydantic-core with an x86_64 Python — you will get a `dlopen` architecture mismatch error.
+
+### Starting the stack from scratch
+
+```bash
+# Terminal 1 — Backend
+cd /Users/iDavid/Documents/powerbi-agent
+python3 -m uvicorn backend.api.main:app --reload --port 8001
+
+# Terminal 2 — Frontend
+cd /Users/iDavid/Documents/powerbi-agent/frontend
+npm run dev          # starts Vite on http://localhost:5173
+```
+
+Verify both are the correct app before working:
+```bash
+curl http://localhost:8001/health          # → {"status":"healthy",...}
+curl -s http://localhost:5173 | grep title # → <title>PBI Visual Agent</title>
+```

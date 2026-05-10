@@ -124,3 +124,28 @@ The following issues were discovered during the 2026-04-04 audit. Use this as a 
 **Problem:** `_populate_narrative` and `doc_agent.generate_dictionary` run in parallel via `asyncio.gather`. Both receive the same `spec` object. `_populate_narrative` mutates `spec.pages[0].visuals[n].title` after its LLM call returns. Because asyncio is cooperative (not preemptive), `doc_agent` builds its prompt before either coroutine has received an LLM response — so it reads the pre-narrative title. This is acceptable here but would be a bug if ordering mattered.
 
 **Rule:** Before parallelising two coroutines with `asyncio.gather`, draw the dependency graph. If coroutine B reads data that coroutine A writes, they must remain sequential. Document the accepted read order in a comment above the `gather` call.
+
+### Pitfall 9: `soak_test.py` health URL was hardcoded to port 8000
+
+**Problem:** `worker_health` in `scripts/soak_test.py` had a hardcoded URL `http://127.0.0.1:8000/health`, ignoring the `SOAK_BASE_URL` environment variable. When the backend runs on any other port (e.g., 8001), every health check produces a `ConnectError` and the test reports 100% failure on the health endpoint — masking whether the actual backend is healthy.
+
+**Fix applied (2026-04-05):** The health URL is now derived from `SOAK_BASE_URL`:
+```python
+_base_origin = BASE_URL.split("/api/")[0] if "/api/" in BASE_URL else BASE_URL.rsplit("/", 1)[0]
+HEALTH_URL = f"{_base_origin}/health"
+```
+
+**Rule:** Never hardcode a port inside a test or diagnostic script. Always derive the target from a single configuration source (`SOAK_BASE_URL`, `BASE_URL`, or an env var). When adding a new endpoint to the soak worker, use `BASE_URL` or `HEALTH_URL`, not a literal string.
+
+### Pitfall 10: Confusing port 3001 (FPL DNA) with this project's frontend
+
+**Problem:** On this development machine, port 3001 is occupied by a separate Next.js project ("FPL DNA"). Assuming that `localhost:3001` is the Power BI Agent frontend leads to testing the wrong application and missing real frontend errors.
+
+**Rule:** Always verify the frontend identity before testing:
+```bash
+curl -s http://localhost:5173 | grep '<title>'   # must be "PBI Visual Agent"
+```
+The Power BI Agent frontend runs on **port 5173** (Vite default). If it is not running, start it:
+```bash
+cd frontend && npm run dev
+```

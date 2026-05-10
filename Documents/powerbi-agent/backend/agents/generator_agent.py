@@ -27,7 +27,7 @@ from backend.agents.layout_tiling_agent import LayoutTilingAgent
 from backend.agents.m_architect_agent import MArchitectAgent
 from backend.agents.narrative_specialist import NarrativeSpecialistAgent
 from backend.agents.orchestrator_agent import OrchestratorAgent
-from backend.agents.quality_gate_agent import QualityGateAgent
+from backend.agents.quality_gate_worker import QualityGateWorker
 from backend.agents.template_selection_agent import TemplateSelectionAgent
 from backend.agents.theme_architect_agent import BrandDNA, ThemeArchitectAgent
 from backend.agents.title_engineer_agent import TitleEngineerAgent
@@ -41,6 +41,9 @@ from backend.services.llm_service import llm_json
 from backend.services.pbix_service import assemble_pbix, parse_report_spec, validate_report_spec
 from backend.services.theme_service import load_theme
 
+from backend.agents.supervisor import Supervisor
+from backend.models.agent_context import AgentRunContext, WorkerInput
+
 logger = get_logger(__name__)
 
 
@@ -49,10 +52,11 @@ def suggest_visuals_from_schema(schema_summary: dict) -> str:
     Analyse a data schema and return structured visual recommendations for the generator prompt.
     Covers: time-series → lineChart, comparison → barChart, KPI cards, geographic → filledMap,
     part-to-whole (≤7 categories) → donutChart, distribution → columnChart histogram,
-    correlation → scatterChart.
+    correlation → scatterChart, variance → waterfallChart, interaction → slicer.
     """
     hints = []
     cols = schema_summary.get("columns", [])
+    prompt_context = schema_summary.get("summary", "").lower()
 
     # Column classification
     time_cols = [
@@ -68,14 +72,14 @@ def suggest_visuals_from_schema(schema_summary: dict) -> str:
         c["name"] for c in cols
         if c.get("type") == "text" and c.get("cardinality", 999) <= 50
     ]
-    high_card_cat_cols = [
-        c["name"] for c in cols
-        if c.get("type") == "text" and c.get("cardinality", 0) > 50
-    ]
     metric_cols = [
         c["name"] for c in cols
         if c.get("type") in ["number", "decimal", "integer", "float"]
         and not any(k in c["name"].lower() for k in ["id", "zip", "code", "postal", "phone"])
+    ]
+    variance_cols = [
+        c["name"] for c in metric_cols
+        if any(k in c.lower() for k in ["variance", "diff", "change", "delta", "vs"])
     ]
 
     # Time-series → lineChart (highest priority for trend data)
@@ -92,19 +96,17 @@ def suggest_visuals_from_schema(schema_summary: dict) -> str:
             f"MUST include card visuals (Hero Row) for each key metric: {', '.join(kpi_targets)}."
         )
 
+    # Variance → waterfallChart
+    if variance_cols:
+        hints.append(
+            f"Use a waterfallChart to show the components of '{variance_cols[0]}' "
+            f"(appropriate for showing variance or change breakdown)."
+        )
+
     # Category comparison → barChart or treemap
     if cat_cols and metric_cols:
-        if cat_cols[0]:
-            hints.append(
-                f"Use a barChart (sorted descending) to compare '{metric_cols[0]}' across '{cat_cols[0]}' categories."
-            )
-
-    # Part-to-whole → donutChart (only if ≤7 distinct categories — Evergreen rule O2)
-    small_cat_cols = [c["name"] for c in cols if c.get("type") == "text" and 2 <= c.get("cardinality", 999) <= 7]
-    if small_cat_cols and metric_cols:
         hints.append(
-            f"Use a donutChart for '{small_cat_cols[0]}' vs '{metric_cols[0]}' "
-            f"(≤7 categories — ideal for part-to-whole per Evergreen rule O2)."
+            f"Use a barChart (sorted descending) to compare '{metric_cols[0]}' across '{cat_cols[0]}' categories."
         )
 
     # Geographic distribution → filledMap
@@ -113,24 +115,21 @@ def suggest_visuals_from_schema(schema_summary: dict) -> str:
             f"Use a filledMap to show geographic distribution of '{metric_cols[0]}' by '{geo_cols[0]}'."
         )
 
-    # Distribution → columnChart (histogram-style)
-    if len(metric_cols) >= 2 and not time_cols:
+    # Filtering → slicer (Essential for interactivity)
+    if cat_cols:
+        slicer_targets = cat_cols[:3]
         hints.append(
-            f"Use a columnChart to show distribution of '{metric_cols[0]}' values across ranges "
-            f"(histogram pattern — appropriate when no time dimension is present)."
+            f"Add slicer visuals for {', '.join(slicer_targets)} to allow report filtering."
         )
-
-    # Correlation → scatterChart (when 2+ numeric columns, no time dimension)
-    if len(metric_cols) >= 2:
-        hints.append(
-            f"Consider a scatterChart to show correlation between '{metric_cols[0]}' and '{metric_cols[1]}'."
-        )
+    if time_cols:
+        hints.append(f"Add a slicer for '{time_cols[0]}' (date range) to control report time scope.")
 
     # High-cardinality categories → matrix or treemap
+    high_card_cat_cols = [c["name"] for c in cols if c.get("type") == "text" and c.get("cardinality", 0) > 50]
     if high_card_cat_cols and metric_cols:
         hints.append(
             f"Use a matrix or treemap (NOT a pie chart) for '{high_card_cat_cols[0]}' "
-            f"which has >50 distinct values."
+            f"to handle the high number of distinct values."
         )
 
     if not hints:
@@ -150,7 +149,8 @@ class GeneratorAgent:
 
     def __init__(self, output_dir: Path | None = None) -> None:
         self.output_dir = output_dir or settings.output_dir
-        self.quality_gate = QualityGateAgent()
+        self.supervisor = Supervisor()
+        self.quality_gate = QualityGateWorker()
         self.orchestrator = OrchestratorAgent()
 
         # Phase 7 V2 Agents
@@ -177,34 +177,52 @@ class GeneratorAgent:
         Main flow for text-to-PBIX.
         Pipeline: IntentClassify → Draft → Review/Refine → Phase7+Build
         """
-        logger.info("Generator: Classifying prompt intent", extra={"page_count": page_count})
+        context = self.supervisor.start_run(metadata={"prompt": prompt, "page_count": page_count})
+        try:
+            logger.info("Generator: Classifying prompt intent", extra={"page_count": page_count})
 
-        # 1. Intent Classification Pass (replaces free-text _plan_report_narrative)
-        brief = await self.intent_classifier.classify(prompt, page_count)
-        logger.info(
-            f"Generator: Brief — domain={brief.domain}, audience={brief.audience}, "
-            f"template={brief.template_key}, kpis={brief.required_kpis}"
-        )
+            # 1. Intent Classification Pass
+            from backend.agents.intent_classifier_agent import IntentClassifierInput
+            brief_output = await self.intent_classifier.run(WorkerInput(
+                context=context,
+                params=IntentClassifierInput(prompt=prompt, page_count=page_count)
+            ))
 
-        # 2. Draft Pass — use the enriched prompt from the brief
-        generation_prompt = (
-            f"Create a {page_count}-page Power BI report.\n\n"
-            f"{brief.enriched_prompt}"
-        )
-        spec_dict = await llm_json(
-            prompt=generation_prompt,
-            system=GENERATOR_SYSTEM_PROMPT,
-            report_name=prompt[:50],
-        )
-        spec = parse_report_spec(spec_dict, source_prompt=prompt)
+            if brief_output.error:
+                raise Exception(f"Intent classification failed: {brief_output.error}")
 
-        # 3. Review + Refine Pass
-        spec = await self._refine_if_needed(spec, prompt)
+            brief = brief_output.result
+            logger.info(
+                f"Generator: Brief — domain={brief.domain}, audience={brief.audience}, "
+                f"template={brief.template_key}, kpis={brief.required_kpis}"
+            )
 
-        # 4. Phase 7 Optimization & Assembly (template_key from brief)
-        return await self._run_phase7_and_build(
-            spec, context=prompt, template_key=brief.template_key
-        )
+            # 2. Draft Pass — use the enriched prompt from the brief
+            generation_prompt = (
+                f"Create a {page_count}-page Power BI report.\n\n"
+                f"{brief.enriched_prompt}"
+            )
+            spec_dict = await llm_json(
+                prompt=generation_prompt,
+                system=GENERATOR_SYSTEM_PROMPT,
+                report_name=prompt[:50],
+            )
+            spec = parse_report_spec(spec_dict, source_prompt=prompt)
+            context.add_artifact(producer="DraftGenerator", data=spec)
+
+            # 3. Review + Refine Pass
+            spec = await self._refine_if_needed(spec, prompt)
+
+            # 4. Phase 7 Optimization & Assembly (template_key from brief)
+            return await self._run_phase7_and_build(
+                spec, context_str=prompt, run_context=context, template_key=brief.template_key
+            )
+
+            self.supervisor.complete_run(context.run_id)
+            return response
+        except Exception as e:
+            self.supervisor.fail_run(context.run_id, str(e))
+            raise e
 
     def _persist_documentation(self, spec: ReportSpec, doc: any) -> None:
         """Saves the generated data dictionary to the output directory."""
@@ -225,7 +243,7 @@ class GeneratorAgent:
             "focus (e.g. Overview -> Trends -> Deep-Dive)."
         )
         user_prompt = f"Propose a {page_count}-page journey for: {prompt}"
-        
+
         try:
             # We use a simple text response here to keep it flexible
             from backend.services.llm_service import gemini_complete
@@ -240,7 +258,7 @@ class GeneratorAgent:
             return
 
         summary = await self.narrative_specialist.generate_executive_summary(prompt, measures)
-        
+
         # Look for the Insight Bar slot (usually named INSIGHT_BAR or y around 152)
         for visual in spec.pages[0].visuals:
             if "INSIGHT" in (visual.title or "").upper() or visual.y == 152:
@@ -280,7 +298,21 @@ class GeneratorAgent:
         )
 
         logger.info(f"Generator: Reviewing spec for {original_context}")
-        critique = await self.orchestrator.critique(mock_report)
+
+        # Start a sub-run or use existing context if available
+        # For now, we'll create a new context as _refine_if_needed doesn't have it passed in.
+        # Ideally, we should pass context down.
+        context = self.supervisor.start_run(metadata={"refine_context": original_context})
+
+        from backend.agents.critique_worker import CritiqueWorker
+        critique_worker = CritiqueWorker()
+        critique_output = await critique_worker.run(WorkerInput(context=context, params=mock_report))
+
+        if critique_output.error:
+            logger.warning(f"Generator: Critique failed during refinement: {critique_output.error}")
+            return spec
+
+        critique = critique_output.result
 
         if critique.overall_score < 4.0:
             logger.info(f"Generator: Refining spec (Score: {critique.overall_score}) for {original_context}")
@@ -299,152 +331,184 @@ class GeneratorAgent:
                 report_name=spec.report_name
             )
             return parse_report_spec(spec_dict, source_prompt=original_context)
-        
+
         return spec
 
     async def generate_from_image(
         self, image_bytes: bytes, mime_type: str = "image/png"
     ) -> GenerateResponse:
         """Vision-to-PBIX flow with Specialist Refinement."""
-        logger.info("Generating from image")
-
-        # 1. Image Preprocessing
-        processed_image = self._preprocess_image(image_bytes)
-
-        # 2. Enhanced Vision Prompt
-        vision_system_prompt = (
-            f"{GENERATOR_SYSTEM_PROMPT}\n\n"
-            "ADDITIONAL VISION INSTRUCTIONS:\n"
-            "- Strictly follow the 'DHL Pattern' for layout.\n"
-            "- Identify every visual component in the image.\n"
-            "- Note the visual type and estimate its coordinates on a 1280x720 canvas.\n"
-            "- Rewrite detected labels into full takeaway titles (8-12 words).\n"
-            "- Ensure 16px margins and 16px gutters are maintained."
-        )
-
-        user_prompt = (
-            "Analyse this image of a Power BI report. "
-            "Recreate its layout as a report spec JSON matching the 1280x720 canvas."
-        )
-
-        spec_dict = await llm_json(
-            prompt=user_prompt,
-            system=vision_system_prompt,
-            image_bytes=processed_image
-        )
-        spec = parse_report_spec(spec_dict, source_prompt="[from image]")
-
-        # 3. Brand DNA Extraction (Dynamic Theme)
-        logger.info("Generator: Extracting Brand DNA from image")
-        dna_prompt = (
-            "Analyse this report image and extract the Brand DNA. "
-            "Output a JSON object with: primary_color, secondary_color, background_color (Hex), and font_family."
-        )
+        context = self.supervisor.start_run(metadata={"source": "image"})
         try:
-            dna = await llm_json(
-                prompt=dna_prompt,
-                image_bytes=processed_image,
-                response_model=BrandDNA
+            logger.info("Generating from image")
+
+            # 1. Image Preprocessing
+            processed_image = self._preprocess_image(image_bytes)
+
+            # 2. Enhanced Vision Prompt
+            vision_system_prompt = (
+                f"{GENERATOR_SYSTEM_PROMPT}\n\n"
+                "ADDITIONAL VISION INSTRUCTIONS:\n"
+                "- Strictly follow the 'DHL Pattern' for layout.\n"
+                "- Identify every visual component in the image.\n"
+                "- Note the visual type and estimate its coordinates on a 1280x720 canvas.\n"
+                "- Rewrite detected labels into full takeaway titles (8-12 words).\n"
+                "- Ensure 16px margins and 16px gutters are maintained."
             )
-            theme_json = self.theme_architect.generate_theme_json(dna)
-            # Persist the theme file and update spec to reference it
-            theme_file_path = self.theme_architect.persist_theme(theme_json, spec.report_name)
-            spec.theme_path = str(theme_file_path)
-            logger.info(f"Generator: Applied custom theme for {spec.report_name}")
+
+            user_prompt = (
+                "Analyse this image of a Power BI report. "
+                "Recreate its layout as a report spec JSON matching the 1280x720 canvas."
+            )
+
+            spec_dict = await llm_json(
+                prompt=user_prompt,
+                system=vision_system_prompt,
+                image_bytes=processed_image
+            )
+            spec = parse_report_spec(spec_dict, source_prompt="[from image]")
+            context.add_artifact(producer="VisionDraft", data=spec)
+
+            # 3. Brand DNA Extraction (Dynamic Theme)
+            logger.info("Generator: Extracting Brand DNA from image")
+            dna_prompt = (
+                "Analyse this report image and extract the Brand DNA. "
+                "Output a JSON object with: primary_color, secondary_color, background_color (Hex), and font_family."
+            )
+            try:
+                dna = await llm_json(
+                    prompt=dna_prompt,
+                    image_bytes=processed_image,
+                    response_model=BrandDNA
+                )
+                theme_json = self.theme_architect.generate_theme_json(dna)
+                # Persist the theme file and update spec to reference it
+                theme_file_path = self.theme_architect.persist_theme(theme_json, spec.report_name)
+                spec.theme_path = str(theme_file_path)
+                logger.info(f"Generator: Applied custom theme for {spec.report_name}")
+            except Exception as e:
+                logger.warning(f"Generator: Brand DNA extraction failed, using default theme. {e}")
+
+            # 4. Specialist Review & Refinement
+            spec = await self._refine_if_needed(spec, "[image input]")
+
+            # 5. Template selection — defaults to DHL_EXECUTIVE for recreations
+            template_selection = self.template_selector.select("[image recreation]")
+
+            # 6. Phase 7 Optimization (via shared pipeline)
+            response = await self._run_phase7_and_build(
+                spec, context_str="[from image]", run_context=context, template_key=template_selection.template_key
+            )
+            self.supervisor.complete_run(context.run_id)
+            return response
         except Exception as e:
-            logger.warning(f"Generator: Brand DNA extraction failed, using default theme. {e}")
-
-        # 4. Specialist Review & Refinement
-        spec = await self._refine_if_needed(spec, "[image input]")
-
-        # 5. Template selection — defaults to DHL_EXECUTIVE for recreations
-        template_selection = self.template_selector.select("[image recreation]")
-
-        # 6. Phase 7 Optimization (via shared pipeline)
-        return await self._run_phase7_and_build(
-            spec, context="[from image]", template_key=template_selection.template_key
-        )
+            self.supervisor.fail_run(context.run_id, str(e))
+            raise e
 
     async def generate_from_data_file(
         self, file_bytes: bytes, filename: str
     ) -> GenerateResponse:
         """Infer a report layout from a CSV/Excel schema."""
-        logger.info("Generating from data file", extra={"filename": filename})
-        schema_info = self._summarise_data_file(file_bytes, filename)
+        context = self.supervisor.start_run(metadata={"source": "data_file", "filename": filename})
+        try:
+            logger.info("Generating from data file", extra={"filename": filename})
+            schema_info = self._summarise_data_file(file_bytes, filename)
 
-        # DataValidatorAgent: pre-generation data quality check
-        quality_report = self.data_validator.validate(schema_info, filename)
-        data_warnings = self.data_validator.to_warning_strings(quality_report)
-        if not quality_report.passed:
-            logger.warning(
-                f"DataValidatorAgent: {len(quality_report.issues)} issue(s) found in '{filename}'"
+            # DataValidatorAgent: pre-generation data quality check
+            quality_report = self.data_validator.validate(schema_info, filename)
+            data_warnings = self.data_validator.to_warning_strings(quality_report)
+            if not quality_report.passed:
+                logger.warning(
+                    f"DataValidatorAgent: {len(quality_report.issues)} issue(s) found in '{filename}'"
+                )
+
+            # TemplateSelectionAgent: infer the right layout from the filename + schema
+            template_selection = await self.template_selector.select_async(
+                f"Data report from {filename}"
             )
 
-        # TemplateSelectionAgent: infer the right layout from the filename + schema
-        template_selection = await self.template_selector.select_async(
-            f"Data report from {filename}"
-        )
+            visual_hints = suggest_visuals_from_schema(schema_info)
+            user_prompt = (
+                f"Create a Power BI report based on this data schema:\n{schema_info.get('summary', '')}\n\n"
+                f"{visual_hints}"
+            )
+            spec_dict = await llm_json(
+                prompt=user_prompt,
+                system=GENERATOR_SYSTEM_PROMPT,
+                report_name=filename[:50],
+            )
+            spec = parse_report_spec(spec_dict, source_prompt=f"[from data file: {filename}]")
+            context.add_artifact(producer="DataDraft", data=spec)
 
-        visual_hints = suggest_visuals_from_schema(schema_info)
-        user_prompt = (
-            f"Create a Power BI report based on this data schema:\n{schema_info.get('summary', '')}\n\n"
-            f"{visual_hints}"
-        )
-        spec_dict = await llm_json(
-            prompt=user_prompt,
-            system=GENERATOR_SYSTEM_PROMPT,
-            report_name=filename[:50],
-        )
-        spec = parse_report_spec(spec_dict, source_prompt=f"[from data file: {filename}]")
-
-        # Phase 7 Optimization (parity with generate_from_text)
-        spec = await self._refine_if_needed(spec, f"[from data file: {filename}]")
-        return await self._run_phase7_and_build(
-            spec,
-            context=f"[data file: {filename}]",
-            template_key=template_selection.template_key,
-            extra_warnings=data_warnings,
-        )
+            # Phase 7 Optimization (parity with generate_from_text)
+            spec = await self._refine_if_needed(spec, f"[from data file: {filename}]")
+            response = await self._run_phase7_and_build(
+                spec,
+                context_str=f"[data file: {filename}]",
+                run_context=context,
+                template_key=template_selection.template_key,
+                extra_warnings=data_warnings,
+            )
+            self.supervisor.complete_run(context.run_id)
+            return response
+        except Exception as e:
+            self.supervisor.fail_run(context.run_id, str(e))
+            raise e
 
     async def generate_from_pbix(self, pbix_bytes: bytes) -> GenerateResponse:
         """Use an existing PBIX layout as a starting point."""
-        import tempfile
-
-        from backend.services.pbix_parser import parse_pbix
-
-        with tempfile.NamedTemporaryFile(
-            suffix=".pbix", dir=settings.upload_dir, delete=False
-        ) as tmp:
-            tmp.write(pbix_bytes)
-            tmp_path = Path(tmp.name)
-
+        context = self.supervisor.start_run(metadata={"source": "pbix"})
         try:
-            existing = await parse_pbix(tmp_path)
-        finally:
-            tmp_path.unlink(missing_ok=True)
+            import tempfile
 
-        summary = self._summarise_existing_report(existing)
-        user_prompt = (
-            f"Based on this existing Power BI report structure, "
-            f"create an improved version:\n{summary}"
-        )
-        spec_dict = await llm_json(
-            prompt=user_prompt,
-            system=GENERATOR_SYSTEM_PROMPT,
-            report_name=existing.report_name[:50]
-        )
-        spec = parse_report_spec(spec_dict, source_prompt="[from existing PBIX]")
+            from backend.services.pbix_parser import parse_pbix
 
-        # Phase 7 Optimization (parity with generate_from_text)
-        spec = await self._refine_if_needed(spec, "[from existing PBIX]")
-        return await self._run_phase7_and_build(spec, context="[from existing PBIX]")
+            with tempfile.NamedTemporaryFile(
+                suffix=".pbix", dir=settings.upload_dir, delete=False
+            ) as tmp:
+                tmp.write(pbix_bytes)
+                tmp_path = Path(tmp.name)
+
+            try:
+                existing = await parse_pbix(tmp_path)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+            summary = self._summarise_existing_report(existing)
+            user_prompt = (
+                f"Based on this existing Power BI report structure, "
+                f"create an improved version:\n{summary}"
+            )
+            spec_dict = await llm_json(
+                prompt=user_prompt,
+                system=GENERATOR_SYSTEM_PROMPT,
+                report_name=existing.report_name[:50]
+            )
+            spec = parse_report_spec(spec_dict, source_prompt="[from existing PBIX]")
+            context.add_artifact(producer="PbixDraft", data=spec)
+
+            # Phase 7 Optimization (parity with generate_from_text)
+            spec = await self._refine_if_needed(spec, "[from existing PBIX]")
+            response = await self._run_phase7_and_build(spec, context_str="[from existing PBIX]", run_context=context)
+            self.supervisor.complete_run(context.run_id)
+            return response
+        except Exception as e:
+            self.supervisor.fail_run(context.run_id, str(e))
+            raise e
 
     async def modify_report(
         self, current_spec: ReportSpec, instructions: str
     ) -> GenerateResponse:
         """Iteratively refine a report layout and assemble a new PBIX."""
-        spec = await self.modify_spec(current_spec, instructions)
-        return await self._build_response_from_spec(spec)
+        context = self.supervisor.start_run(metadata={"source": "modify", "instructions": instructions})
+        try:
+            spec = await self.modify_spec(current_spec, instructions)
+            response = await self._build_response_from_spec(spec, run_context=context)
+            self.supervisor.complete_run(context.run_id)
+            return response
+        except Exception as e:
+            self.supervisor.fail_run(context.run_id, str(e))
+            raise e
 
     async def modify_spec(
         self, current_spec: ReportSpec, instructions: str
@@ -525,7 +589,8 @@ class GeneratorAgent:
     async def _run_phase7_and_build(
         self,
         spec: ReportSpec,
-        context: str,
+        context_str: str,
+        run_context: AgentRunContext,
         template_key: str = "DHL_EXECUTIVE",
         extra_warnings: list[str] | None = None,
     ) -> GenerateResponse:
@@ -540,11 +605,11 @@ class GeneratorAgent:
 
         Then build + assemble.
         """
-        logger.info(f"Generator: Phase 7 Pass — context={context}, template={template_key}")
+        logger.info(f"Generator: Phase 7 Pass — context={context_str}, template={template_key}")
 
         # ── Sequential: foundation chain ─────────────────────────────────────
         spec = await self.layout_tiler.optimize_layout(spec, template_key=template_key)
-        spec = await self.title_engineer.rewrite_titles(spec, context=context)
+        spec = await self.title_engineer.rewrite_titles(spec, context=context_str)
 
         dax_response = await self.dax_generator.generate_measures(spec)
         measures = dax_response.measures if hasattr(dax_response, "measures") else []
@@ -561,7 +626,7 @@ class GeneratorAgent:
 
         t_parallel_start = time.perf_counter()
         await asyncio.gather(
-            self._populate_narrative(spec, context, measures),
+            self._populate_narrative(spec, context_str, measures),
             _doc_task(),
         )
         logger.info(
@@ -569,11 +634,11 @@ class GeneratorAgent:
             f"{time.perf_counter() - t_parallel_start:.1f}s (parallel)"
         )
 
-        return await self._build_response_from_spec(spec, extra_warnings=extra_warnings)
+        return await self._build_response_from_spec(spec, run_context=run_context, extra_warnings=extra_warnings)
 
     # ── Private: build and validate ───────────────────────────────────────────
 
-    async def _build_response_from_spec(self, spec: ReportSpec, extra_warnings: list[str] | None = None) -> GenerateResponse:
+    async def _build_response_from_spec(self, spec: ReportSpec, run_context: AgentRunContext, extra_warnings: list[str] | None = None) -> GenerateResponse:
         # Overlap detection and resolution
         for page in spec.pages:
             overlaps = GeometryTool.detect_overlaps(page)
@@ -604,12 +669,14 @@ class GeneratorAgent:
 
         # Quality Gate — surfaces LLM-detected issues as warnings without blocking assembly
         try:
-            qa_result = await self.quality_gate.review(spec)
-            qa_issues = qa_result.get("issues", [])
-            qa_score = qa_result.get("quality_score", 100)
-            if qa_issues:
-                logger.info(f"Quality Gate score: {qa_score}, issues: {qa_issues}")
-                warnings.extend([f"QA: {issue}" for issue in qa_issues])
+            qa_output = await self.quality_gate.run(WorkerInput(context=run_context, params=spec))
+            if not qa_output.error and qa_output.result:
+                qa_result = qa_output.result
+                qa_issues = qa_result.issues
+                qa_score = qa_result.quality_score
+                if qa_issues:
+                    logger.info(f"Quality Gate score: {qa_score}, issues: {qa_issues}")
+                    warnings.extend([f"QA: {issue}" for issue in qa_issues])
         except Exception as e:
             logger.warning(f"Quality Gate review failed (non-blocking): {e}")
 

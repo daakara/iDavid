@@ -25,9 +25,11 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from backend.agents.base_worker import BaseWorker
 from backend.core.config import settings
 from backend.core.logging import get_logger
 from backend.core.templates import TEMPLATES
+from backend.models.agent_context import WorkerInput, WorkerOutput
 from backend.services.llm_service import llm_json
 
 logger = get_logger(__name__)
@@ -37,8 +39,8 @@ class GenerationBrief(BaseModel):
     """Structured output of the intent classification pass."""
 
     # Domain and audience
-    domain: Literal["sales", "hr", "finance", "operations", "retail", "marketing", "it", "custom"]
-    audience: Literal["executive", "analyst", "operational"]
+    domain: Literal["sales", "hr", "finance", "operations", "retail", "marketing", "it", "logistics", "healthcare", "education", "custom"]
+    audience: Literal["executive", "analyst", "operational", "mobile"]
 
     # Report structure
     template_key: str = Field(default="DHL_EXECUTIVE")
@@ -62,11 +64,12 @@ _SYSTEM_PROMPT = """
 You are a Power BI Report Experience Designer. Given a user's report request, extract a
 structured GenerationBrief that will guide the AI report generator.
 
-Domain options: sales, hr, finance, operations, retail, marketing, it, custom
+Domain options: sales, hr, finance, operations, retail, marketing, it, logistics, healthcare, education, custom
 Audience:
   - "executive": C-suite, board, management. Wants KPIs, trends, variance. No jargon.
   - "analyst": Data team, FP&A. Wants drill-down, matrices, filters, granular detail.
   - "operational": Field teams, supervisors. Wants current status, alerts, task tracking.
+  - "mobile": For mobile device consumption.
 
 Template selection rules:
   - DHL_EXECUTIVE for executive audience or any KPI/overview/summary request
@@ -115,14 +118,46 @@ _DOMAIN_DEFAULTS: dict[str, dict] = {
         "key_dimensions": ["Channel", "Campaign", "Month", "Segment"],
         "page_focus": ["Campaign Overview", "Channel Mix", "Conversion Funnel"],
     },
+    "logistics": {
+        "required_kpis": ["FreightCost", "OnTimeShipment", "DamageRate", "WarehouseUtil"],
+        "key_dimensions": ["Carrier", "Route", "Origin", "Destination"],
+        "page_focus": ["Shipping Efficiency", "Cost Analysis", "Warehouse Status"],
+    },
+    "healthcare": {
+        "required_kpis": ["PatientVolume", "AvgStayLength", "ReadmissionRate", "PatientSat"],
+        "key_dimensions": ["Department", "Doctor", "InsuranceType", "Month"],
+        "page_focus": ["Clinical Outcomes", "Operational Metrics", "Patient Demographics"],
+    },
+    "education": {
+        "required_kpis": ["GraduationRate", "Enrollment", "AvgGPA", "Attendance"],
+        "key_dimensions": ["GradeLevel", "Subject", "Teacher", "Semester"],
+        "page_focus": ["Academic Performance", "Enrollment Trends", "Student Engagement"],
+    },
 }
 
 
-class IntentClassifierAgent:
+class IntentClassifierInput(BaseModel):
+    prompt: str
+    page_count: int = 1
+
+
+class IntentClassifierAgent(BaseWorker[IntentClassifierInput, GenerationBrief]):
     """
     Classifies user prompt into a structured GenerationBrief.
     Replaces the free-text _plan_report_narrative() in GeneratorAgent.
     """
+
+    async def run(self, input_data: WorkerInput[IntentClassifierInput]) -> WorkerOutput[GenerationBrief]:
+        """
+        Implementation of the BaseWorker contract.
+        """
+        try:
+            brief = await self.classify(input_data.params.prompt, input_data.params.page_count)
+            input_data.context.add_artifact(producer="IntentClassifier", data=brief)
+            return WorkerOutput(result=brief)
+        except Exception as e:
+            logger.error(f"IntentClassifierAgent failed: {e}")
+            return WorkerOutput(error=str(e))
 
     async def classify(self, prompt: str, page_count: int = 1) -> GenerationBrief:
         """
@@ -181,6 +216,9 @@ class IntentClassifierAgent:
             "operations": sum(1 for k in ["operation", "supply chain", "inventory", "sla", "defect", "utilization"] if k in lower),
             "retail": sum(1 for k in ["retail", "store", "inventory", "basket", "footfall"] if k in lower),
             "marketing": sum(1 for k in ["marketing", "campaign", "lead", "conversion", "roi", "cac"] if k in lower),
+            "logistics": sum(1 for k in ["logistics", "freight", "shipping", "warehouse", "carrier", "route"] if k in lower),
+            "healthcare": sum(1 for k in ["healthcare", "patient", "clinical", "hospital", "doctor", "medical"] if k in lower),
+            "education": sum(1 for k in ["education", "student", "school", "academic", "enrollment", "gpa", "teacher"] if k in lower),
         }
         best = max(domain_scores, key=domain_scores.get)
         if domain_scores[best] > 0:

@@ -11,6 +11,9 @@ from pathlib import Path
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 BASE_URL = os.getenv("SOAK_BASE_URL", "http://127.0.0.1:8000/api/v1")
+# Derive health endpoint from BASE_URL host (strips /api/v1 path)
+_base_origin = BASE_URL.split("/api/")[0] if "/api/" in BASE_URL else BASE_URL.rsplit("/", 1)[0]
+HEALTH_URL = f"{_base_origin}/health"
 PBIX_FIXTURE = Path("tests/sample.pbix")
 # Cloud LLM (Gemini/Anthropic): ~30–60s per generation → 120s is fine
 # Local Ollama (llama3:8b): 10+ serial calls × 15–40s = 3–7 min → use 600s
@@ -84,7 +87,7 @@ async def worker_health(client: httpx.AsyncClient, stop: asyncio.Event):
     while not stop.is_set():
         t0 = time.perf_counter()
         try:
-            r = await client.get("http://127.0.0.1:8000/health", timeout=5)
+            r = await client.get(HEALTH_URL, timeout=5)
             metrics["health"].record_ok(time.perf_counter() - t0, r.status_code)
         except Exception as e:
             metrics["health"].record_err(time.perf_counter() - t0, e)
@@ -143,7 +146,7 @@ async def run_soak_test(duration: int = 60, generate_workers: int = 2, mode: str
     rss_start = get_backend_rss_mb()
     print(f"\n{'═'*65}")
     print(f"  🔥 SOAK TEST  duration={duration}s  workers={generate_workers}  mode={mode}")
-    print(f"  Backend: {BASE_URL}   RSS start: {rss_start:.1f} MB")
+    print(f"  Backend API: {BASE_URL}   Health: {HEALTH_URL}   RSS start: {rss_start:.1f} MB")
     print(f"{'═'*65}\n")
 
     stop = asyncio.Event()
@@ -211,4 +214,3 @@ if __name__ == "__main__":
         print("Mode must be: mixed | gen | crit")
         sys.exit(2)
     asyncio.run(run_soak_test(duration=duration, generate_workers=workers, mode=mode))
-
